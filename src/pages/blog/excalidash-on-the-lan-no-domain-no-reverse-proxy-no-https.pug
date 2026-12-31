@@ -1,0 +1,224 @@
+extends ../../layout/blog-layout.pug
+
+block title
+    - var date = "2026-12-30"
+    - var title = "ExcaliDash on the LAN: no domain, no reverse proxy, no HTTPS"
+    - var description = "Guide to self-hosting ExcaliDash on your LAN without a domain, reverse proxy, or HTTPS"
+    - var thumbnail = "https://www.teklynk.com/assets/images/excalidash-2026-12-30-20-28-21.811.jpg"
+    - var pageUrl = "https://www.teklynk.com/blog/excalidash-on-the-lan-no-domain-no-reverse-proxy-no-https"
+    - var gitHubUrl = ""
+    - var skills = []
+    | Teklynk - #{title}
+
+block content
+
+    h2 The Story
+
+    p I know how this sounds. A web app, hosted over plain HTTP, on a raw internal IP address, with no domain, no certificate, and no reverse proxy. By every convention of modern self-hosting, this is the wrong way to do it. Hear me out.
+
+    p I'm not speaking hypothetically. A while back I stood up a web app the "proper" way: secured behind Cloudflare, firewall rules dialed in, a dedicated database server, DNS records internal and external, permission policies mapped out. A full day of careful, competent setup work. Three months later I checked the logs out of curiosity. Not one login. Not mine, not anyone's. Every piece of that infrastructure was polished, correct, and completely unused.
+
+    p That experience is why this post exists. Before you invest a day (or a weekend) in hardening something, it's worth asking whether anyone wants the soft version. If nobody logs into the plain, unpolished deployment on your LAN, nobody was going to log into the hardened one either on day one, and you saved yourself a day. If they do use it, you've learned something no amount of upfront planning tells you: that the audience is real. That's the moment the certificates, the reverse proxy, and the DNS records become worth their effort, because now there's something to protect.
+
+    h2 What you're deploying
+
+    p ExcaliDash is a self-hosted Excalidraw workspace with saved drawings, collections, version history, real-time collaboration, and optional OIDC login. The Docker stack is two containers:
+
+    ul 
+        li backend: Express API, SQLite database, Socket.IO for live collaboration
+        li frontend: nginx serving the built UI; it proxies /api and /socket.io to the backend
+
+    p The browser only ever talks to the frontend on port 6767. Everything else stays inside the Docker network.
+    p Using the published images (#[code zimengxiong/excalidash-backend], #[code zimengxiong/excalidash-frontend]) instead of building from source makes upgrades a tag change. Pin the tag to the release you're actually running rather than #[code latest].
+
+    h2 The compose file
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-yaml.
+
+                services:
+                  backend:
+                    image: zimengxiong/excalidash-backend:0.7.0
+                    container_name: excalidash-backend
+                    init: true
+                    environment:
+                      - DATABASE_PROVIDER=sqlite
+                      - DATABASE_URL=file:/app/prisma/dev.db
+                      - PORT=8000
+                      - NODE_ENV=production
+                      - AUTH_MODE=${AUTH_MODE:-local}
+                      - FRONTEND_URL=http://192.168.0.XX:6767
+                      - TRUST_PROXY=false
+                    volumes:
+                      - backend-data:/app/prisma
+                    networks:
+                      - excalidash-network
+                    restart: unless-stopped
+                    healthcheck:
+                      test:
+                        [
+                          "CMD",
+                          "node",
+                          "-e",
+                          "require('http').get('http://127.0.0.1:8000/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))",
+                        ]
+                      interval: 30s
+                      timeout: 10s
+                      retries: 3
+
+                  frontend:
+                    image: zimengxiong/excalidash-frontend:0.7.0
+                    container_name: excalidash-frontend
+                    ports:
+                      - "6767:8080"
+                    environment:
+                      - BACKEND_URL=excalidash-backend:8000
+                    depends_on:
+                      backend:
+                        condition: service_healthy
+                    networks:
+                      - excalidash-network
+                    restart: unless-stopped
+
+                networks:
+                  excalidash-network:
+                    driver: bridge
+
+                volumes:
+                  backend-data:
+
+    p Then #[code docker compose up -d] and open #[code http://192.168.0.XX:6767] #[small (your server IP address)]. If you have UFW or another firewall, make sure to allow port 6767. #[br] Example: #[code sudo ufw allow from 192.168.0.0/24 to any proto tcp port 6767 comment "Internal - ExcaliDash"].
+
+    h2 Gotcha 1: "Origin not allowed"
+
+    p The first-run screen asks you to choose an authentication mode. Pick either option and you get:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                Origin not allowed
+
+    p The page loads fine, so it looks like a frontend bug. It isn't. The backend has CSRF protection that checks the browser's #[code Origin] header against an allowlist, and the allowlist is whatever you put in #[code FRONTEND_URL]. Out of the box that's unset or points at #[code localhost:6767], so a request from #[code http://192.168.0.XX:6767] gets a 403:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                { "error": "CSRF origin mismatch", "message": "Origin not allowed" }
+
+    p The fix is one line on the #[strong backend]:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                FRONTEND_URL: http://192.168.0.XX:6767
+
+    p The value must be the exact origin the browser uses: scheme, IP, port, no trailing slash. Want to open it from more than one address? Comma-separate them:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                FRONTEND_URL: http://192.168.0.XX:6767,http://localhost:6767
+
+    p This trips people up because it's easy to edit the wrong container. #[code FRONTEND_URL] belongs on the backend. The frontend's equivalent is #[code BACKEND_URL], which is the internal hop.
+
+    h2 Gotcha 2: 502 on every API call
+
+    p Second failure mode: the UI loads, but clicking anything gives a 502 on #[code /api/...], and the frontend log says:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                backend could not be resolved (3: Host not found)
+                no live upstreams while connecting to upstream ... upstream: "http://excalidash_backend/auth/status"
+
+    p nginx in the frontend container resolves the backend by hostname when it starts. The default #[code BACKEND_URL] is #[code backend:8000], which assumes the backend service is named backend and that nothing else renames it. If your stack uses a container name or a different service name, that hostname doesn't exist on the network, and every proxied request 502s while static files keep serving.
+
+    p Set it explicitly on the #[strong frontend]:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                BACKEND_URL: excalidash-backend:8000
+
+    p Host and port, no scheme. Check it from inside the container:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                docker exec excalidash-frontend getent hosts excalidash-backend
+
+    p If that prints an IP, nginx will resolve it. If it prints nothing, the two containers aren't on the same Docker network. Check the #[code networks:] block.
+
+    p One consequence: because nginx caches the resolved address, recreating the backend on a new IP means restarting the frontend too. A stack update that recreates both handles this.
+
+    h2 A note on AUTH_MODE
+
+    p The compose file above defaults to #[code AUTH_MODE=local], which means ExcaliDash email and password accounts. That's what you want for a small team. If the instance is just for you and you'd rather not manage accounts at all, #[code AUTH_MODE=disabled] gives every visitor the same shared identity. The docs caution against that on anything shared, and it also means no sign-in screen, so think before disabling. The other modes (#[code hybrid] and #[code oidc_enforced]) need an OIDC provider such as Authentik or Keycloak and are beyond what this post covers.
+
+    h2 What you don't need to configure: the secrets
+
+    p The production compose passes #[code JWT_SECRET] and #[code CSRF_SECRET] through from the environment, and if they're empty the backend entrypoint generates them on first start and writes them to the volume:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                /app/prisma/.jwt_secret    (64 bytes, hex)
+                /app/prisma/.csrf_secret   (44 bytes, base64)
+
+    p They persist across restarts and rebuilds, both with 600 permissions. For a single instance there's nothing to set. The only reason to put them in an #[code .env] is portability: use it if you want the secrets to survive deleting and recreating the volume, or if you plan to run more than one backend replica. A #[code JWT_SECRET] shorter than 32 characters will make the backend refuse to start in production.
+
+    p Back up the #[code backend-data] volume. It holds the SQLite database, uploaded images, and those two secret files. Don't run #[code docker compose down -v] casually.
+
+    h2 Is plain HTTP really okay?
+
+    p This is the part where the "bad idea" instinct from the intro gets a fair hearing. For a LAN-only deployment, HTTP is fine. Nothing in the app requires HTTPS; the browser is happy to load it, and real-time collaboration works. Live editing runs over WebSocket on #[code /socket.io/], which is a normal HTTP upgrade.
+
+    p Two things to be honest about:
+
+    ul 
+        li #[strong Traffic is unencrypted]. Drawings and login credentials cross the local network in the clear. That's fine on a home LAN or an internal office network you trust; it's not fine across a network you don't control, or for anything you'd mind a packet capture seeing. If your LAN carries untrusted guests on the same segment, that changes the math.
+        li #[strong Some browser APIs need a secure context]. #[code crypto.subtle], clipboard access, and service workers are only granted to #[code https://] and #[code localhost]. If you hit a feature that silently doesn't work, Chrome and Firefox let you mark a specific origin as secure (#[code chrome://flags/#unsafely-treat-insecure-origin-as-secure], or #[code dom.securecontext.allowlist] in Firefox). The more honest fix is a real certificate.
+
+    p If the pilot worked and the audience grew, and you want TLS without buying a domain or opening ports, the two least-fussy routes are Caddy with #[code tls internal] on the same host (a three-line Caddyfile, then import Caddy's root CA on each device) or Tailscale, which hands out a publicly trusted certificate for a #[code *.ts.net] name. Either way, add the new origin to #[code FRONTEND_URL] and change #[code TRUST_PROXY] to the number of proxy hops (usually #[code 1]).
+
+    h2 Updating later
+
+    p Upgrades are a tag change. Pin the new version, pull, and recreate both containers:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                docker compose pull
+                docker compose up -d
+
+    p Because the frontend caches the backend's IP, make sure the frontend gets recreated along with the backend. #[code docker compose up -d] handles that; a manual restart of only one container does not.
+
+    h2 First login
+
+    p The first account needs a one-time setup code printed in the backend log:
+
+    div.shadow-sm 
+        pre.line-numbers
+            code.language-bash.
+                docker compose logs --tail=200 backend | grep "BOOTSTRAP SETUP"
+
+    p It expires after 15 minutes; restarting the backend issues a new one.
+
+    h2 Troubleshooting quick reference
+
+    ul 
+        li #[strong "Origin not allowed"] → the browser's #[code Origin] isn't in the backend's list. Check #[code FRONTEND_URL] on the backend and compare it to the exact origin in your browser's DevTools Network tab.
+        li #[strong 502 on /api/...] → nginx can't reach the backend. Check #[code BACKEND_URL] on the frontend and run #[code docker exec excalidash-frontend getent hosts excalidash-backend]. Also scan #[code docker logs excalidash-frontend] for "Host not found".
+        li #[strong Backend exits at startup] → usually config validation: a #[code JWT_SECRET] under 32 characters or a malformed #[code FRONTEND_URL]. Read #[code docker logs excalidash-backend].
+        li #[strong Page loads but nothing responds after a redeploy] → stale DNS in the frontend nginx. Recreate the frontend.
+
+    h2 The short version
+
+    ul 
+        li Two containers, one port, no domain, no proxy.
+        li #[code FRONTEND_URL] on the backend = the exact origin in your browser. That's the CSRF allowlist.
+        li #[code BACKEND_URL] on the frontend = #[code hostname:8000] of the backend service, which is what nginx proxies to.
+        li Leave the secrets alone; they're generated and persisted for you.
+        li Back up the volume. Plain HTTP is fine for a trusted LAN, and the only thing you give up is encryption in transit.
+        li Start simple, and add TLS, a proxy, or a domain only when the usage justifies it.
